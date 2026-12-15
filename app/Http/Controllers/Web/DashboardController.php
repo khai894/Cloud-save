@@ -8,8 +8,11 @@ use App\Models\SaveSnapshot;
 use App\Models\TamperLog;
 use App\Models\User;
 use App\Services\LeaderboardService;
+use App\Services\SaveService;
+use Illuminate\Http\Client\Pool;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Http;
@@ -21,28 +24,52 @@ class DashboardController extends Controller
 {
     public function __construct(
         private readonly LeaderboardService $leaderboardService,
+        private readonly SaveService $saveService,
     ) {}
 
     public function home(): View
     {
-        return view('wiki');
+        $leaderboard = $this->leaderboardService->top(10);
+        $featuredMerch = array_slice(ShopController::catalog(), 0, 3);
+
+        return view('wiki', compact('leaderboard', 'featuredMerch'));
     }
 
     public function index(): View
     {
-        $saves = GameSave::with('user')->latest('updated_at')->take(20)->get();
-        $snapshots = SaveSnapshot::with('gameSave.user')->latest('created_at')->take(20)->get();
-        $tamperLogs = TamperLog::with('user')->latest('created_at')->take(20)->get();
-        $leaderboard = $this->leaderboardService->top(10);
+        return view('dashboard', $this->collectDashboardData());
+    }
 
-        $stats = [
-            'total_saves' => GameSave::count(),
-            'total_snapshots' => SaveSnapshot::count(),
-            'total_tamper' => TamperLog::where('severity', 'high')->count(),
-            'total_conflicts' => TamperLog::where('reason', 'Force Overwrite')->count(),
-        ];
+    public function state(): JsonResponse
+    {
+        $data = $this->collectDashboardData();
 
-        return view('dashboard', compact('saves', 'snapshots', 'tamperLogs', 'leaderboard', 'stats'));
+        return response()->json([
+            'stats' => $data['stats'],
+            'leaderboard' => $data['leaderboard'],
+            'saves' => $data['saves']->map(fn (GameSave $s) => [
+                'id' => $s->id,
+                'player' => $s->user->name ?? 'User #' . $s->user_id,
+                'slot_name' => $s->slot_name,
+                'version' => $s->version,
+                'turn_number' => $s->turn_number,
+                'file_size' => $s->file_size,
+                'checksum' => substr($s->checksum, 0, 12) . '…',
+                'updated_at' => $s->updated_at?->format('H:i:s d/m'),
+                'snapshots_count' => $s->snapshots_count,
+            ]),
+            'tamper_logs' => $data['tamperLogs']->map(fn (TamperLog $l) => [
+                'id' => $l->id,
+                'created_at' => $l->created_at?->format('H:i:s d/m'),
+                'player' => $l->user->name ?? 'Guest',
+                'slot_name' => $l->slot_name ?? '-',
+                'reason' => $l->reason,
+                'rule_code' => $l->rule_code ?? '-',
+                'severity' => $l->severity,
+                'action_taken' => $l->action_taken,
+                'request_id' => $l->request_id ? substr($l->request_id, 0, 8) : '-',
+            ]),
+        ]);
     }
 
     public function inspectSave(GameSave $save): JsonResponse
@@ -51,39 +78,72 @@ class DashboardController extends Controller
         $compressed = $disk->get($save->r2_path);
         $json = $compressed ? @gzdecode($compressed) : null;
 
+        $snapshots = SaveSnapshot::where('game_save_id', $save->id)
+            ->orderByDesc('version')
+            ->get()
+            ->map(fn (SaveSnapshot $snap) => [
+                'id' => $snap->id,
+                'version' => $snap->version,
+                'turn_number' => $snap->turn_number,
+                'note' => $snap->note ?? 'Auto Snapshot',
+                'is_milestone' => (bool) $snap->is_milestone,
+                'checksum' => substr($snap->checksum, 0, 12) . '…',
+                'created_at' => $snap->created_at?->format('H:i:s d/m'),
+            ]);
+
         return response()->json([
+            'id' => $save->id,
             'slot' => $save->slot_name,
             'version' => $save->version,
+            'turn_number' => $save->turn_number,
             'r2_path' => $save->r2_path,
             'checksum' => $save->checksum,
+            'file_size' => $save->file_size,
+            'updated_at' => $save->updated_at?->toIso8601String(),
             'game_data' => $json ? json_decode($json, true) : null,
+            'snapshots' => $snapshots,
+        ]);
+    }
+
+    public function rollbackFromDashboard(GameSave $save, SaveSnapshot $snapshot): JsonResponse
+    {
+        if ($snapshot->game_save_id !== $save->id) {
+            return response()->json(['error' => 'Snapshot không thuộc bản save này.'], 422);
+        }
+
+        $updated = $this->saveService->rollback($save->user, $save->slot_name, $snapshot->id, $save->version);
+
+        return response()->json([
+            'status' => 200,
+            'message' => "Đã rollback slot {$updated->slot_name} về nội dung v{$snapshot->version} (tạo v{$updated->version}).",
+            'data' => [
+                'version' => $updated->version,
+                'turn_number' => $updated->turn_number,
+                'checksum' => $updated->checksum,
+            ],
         ]);
     }
 
     public function simulate(Request $request): JsonResponse
     {
-        $action = $request->input('action', 'valid_save');
+        $action = (string) $request->input('action', 'valid_save');
         $user = User::firstOrCreate(
             ['email' => 'player@test.com'],
             ['name' => 'Aurelia Heir', 'password' => Hash::make('123456')]
         );
 
-        $tokenRecord = $user->tokens()->latest()->first();
-        if (! $tokenRecord || ! $tokenRecord->session_secret_encrypted) {
-            $secret = base64_encode(random_bytes(32));
-            $newToken = $user->createToken('simulator', ['*'], now()->addHours(24));
-            $newToken->accessToken->forceFill([
-                'session_secret_encrypted' => Crypt::encryptString($secret),
-            ])->save();
-            $bearer = $newToken->plainTextToken;
-        } else {
-            $secret = Crypt::decryptString($tokenRecord->session_secret_encrypted);
-            $newToken = $user->createToken('simulator', ['*'], now()->addHours(24));
-            $newToken->accessToken->forceFill([
-                'session_secret_encrypted' => Crypt::encryptString($secret),
-            ])->save();
-            $bearer = $newToken->plainTextToken;
+        // Clear any cooldown for simulator user on valid_save/reset so demo never gets stuck
+        if (in_array($action, ['valid_save', 'force_overwrite', 'rollback'], true)) {
+            try {
+                Cache::forget("coa:cooldown:{$user->id}");
+            } catch (\Throwable) {
+            }
         }
+
+        [$bearer, $secret] = $this->getOrCreateSimulatorCredentials($user);
+        $baseUrl = rtrim((string) config('app.url', 'http://127.0.0.1:8000'), '/');
+        // Inside Docker container, localhost:8000 maps to 127.0.0.1:8000
+        $apiBase = str_replace('localhost', '127.0.0.1', $baseUrl);
 
         $currentSave = GameSave::where('user_id', $user->id)->where('slot_name', 'auto_save')->first();
         $baseVersion = $currentSave?->version ?? 0;
@@ -109,43 +169,315 @@ class DashboardController extends Controller
             ],
         ];
 
+        $path = '/api/saves/auto_save';
+        $startedAt = microtime(true);
+
+        // Special Scenario: Parallel 2-device conflict (409)
+        if ($action === 'parallel_conflict') {
+            if (! $currentSave) {
+                $this->sendSignedRequest($apiBase, $path, $payload, $bearer, $secret);
+                $currentSave = GameSave::where('user_id', $user->id)->where('slot_name', 'auto_save')->first();
+                $payload['base_version'] = $currentSave?->version ?? 1;
+                $payload['game_data']['turn_number'] = ($currentSave?->turn_number ?? 1) + 1;
+            }
+
+            $p1 = $payload;
+            $p2 = $payload;
+            $p2['game_data']['resources']['stone'] = 45;
+
+            $req1 = $this->buildSignedHeaders($path, $p1, $bearer, $secret);
+            $req2 = $this->buildSignedHeaders($path, $p2, $bearer, $secret);
+
+            $responses = Http::pool(fn (Pool $pool) => [
+                $pool->as('device_a')->withHeaders($req1['headers'])->withBody($req1['rawBody'], 'application/json')->post($apiBase . $path),
+                $pool->as('device_b')->withHeaders($req2['headers'])->withBody($req2['rawBody'], 'application/json')->post($apiBase . $path),
+            ]);
+
+            $durationMs = (int) round((microtime(true) - $startedAt) * 1000);
+
+            return response()->json([
+                'action' => $action,
+                'status' => 409,
+                'duration_ms' => $durationMs,
+                'request' => [
+                    'method' => 'POST (2× Parallel)',
+                    'path' => $path,
+                    'base_version' => $payload['base_version'],
+                ],
+                'response' => [
+                    'device_a' => ['status' => $responses['device_a']->status(), 'body' => $responses['device_a']->json()],
+                    'device_b' => ['status' => $responses['device_b']->status(), 'body' => $responses['device_b']->json()],
+                ],
+                'latest_tamper_log' => $this->latestTamperLog($user->id),
+            ]);
+        }
+
+        // Special Scenario: Replay within 60s (Idempotent-Replay: true)
+        if ($action === 'replay_recent') {
+            $signed = $this->buildSignedHeaders($path, $payload, $bearer, $secret);
+            $first = Http::withHeaders($signed['headers'])->withBody($signed['rawBody'], 'application/json')->post($apiBase . $path);
+            $second = Http::withHeaders($signed['headers'])->withBody($signed['rawBody'], 'application/json')->post($apiBase . $path);
+            $durationMs = (int) round((microtime(true) - $startedAt) * 1000);
+
+            return response()->json([
+                'action' => $action,
+                'status' => $second->status(),
+                'duration_ms' => $durationMs,
+                'idempotent_replay' => $second->header('Idempotent-Replay') === 'true',
+                'request' => [
+                    'method' => 'POST (2× Same Key)',
+                    'path' => $path,
+                    'idempotency_key' => $signed['headers']['Idempotency-Key'],
+                ],
+                'response' => [
+                    'first_call' => ['status' => $first->status(), 'version' => $first->json('data.version')],
+                    'replay_call' => [
+                        'status' => $second->status(),
+                        'idempotent_replay_header' => $second->header('Idempotent-Replay'),
+                        'body' => $second->json(),
+                    ],
+                ],
+                'latest_tamper_log' => null,
+            ]);
+        }
+
+        // Special Scenario: Spam 12 requests to trigger 429 RATE_LIMITED
+        if ($action === 'spam_429') {
+            $results = [];
+            $lastStatus = 200;
+            $lastBody = null;
+            $retryAfter = null;
+
+            for ($i = 1; $i <= 12; $i++) {
+                $spamPayload = $payload;
+                $spamPayload['base_version'] = 999; // triggers fast check or 429
+                $signed = $this->buildSignedHeaders($path, $spamPayload, $bearer, $secret);
+                $res = Http::withHeaders($signed['headers'])->withBody($signed['rawBody'], 'application/json')->post($apiBase . $path);
+                $results[] = "Req #{$i}: HTTP {$res->status()}";
+                $lastStatus = $res->status();
+                $lastBody = $res->json();
+                if ($res->status() === 429) {
+                    $retryAfter = $res->header('Retry-After');
+                    break;
+                }
+            }
+
+            $durationMs = (int) round((microtime(true) - $startedAt) * 1000);
+
+            return response()->json([
+                'action' => $action,
+                'status' => $lastStatus,
+                'duration_ms' => $durationMs,
+                'request' => ['method' => 'POST (Burst 12×)', 'path' => $path],
+                'response' => [
+                    'summary' => $results,
+                    'retry_after' => $retryAfter,
+                    'last_response' => $lastBody,
+                ],
+                'latest_tamper_log' => $this->latestTamperLog($user->id),
+            ]);
+        }
+
+        // Special Scenario: Rollback to earliest snapshot
+        if ($action === 'rollback') {
+            if (! $currentSave) {
+                return response()->json([
+                    'action' => $action,
+                    'status' => 404,
+                    'duration_ms' => 0,
+                    'request' => ['method' => 'POST', 'path' => '/api/saves/auto_save/rollback/{id}'],
+                    'response' => ['error' => ['code' => 'SAVE_NOT_FOUND', 'message' => 'Hãy bấm "1. Gửi Save hợp lệ" ít nhất 1 lần trước khi Rollback.']],
+                ]);
+            }
+
+            $snapshot = SaveSnapshot::where('game_save_id', $currentSave->id)->orderBy('version')->first();
+            if (! $snapshot) {
+                return response()->json([
+                    'action' => $action,
+                    'status' => 404,
+                    'duration_ms' => 0,
+                    'request' => ['method' => 'POST', 'path' => '/api/saves/auto_save/rollback/{id}'],
+                    'response' => ['error' => ['code' => 'SNAPSHOT_NOT_FOUND', 'message' => 'Chưa có snapshot nào. Đợi Queue Worker xử lý hoặc lưu thêm 1 lần.']],
+                ]);
+            }
+
+            $rollbackPath = "/api/saves/auto_save/rollback/{$snapshot->id}";
+            $rollbackPayload = ['base_version' => $currentSave->version];
+            $signed = $this->buildSignedHeaders($rollbackPath, $rollbackPayload, $bearer, $secret);
+            $res = Http::withHeaders($signed['headers'])->withBody($signed['rawBody'], 'application/json')->post($apiBase . $rollbackPath);
+            $durationMs = (int) round((microtime(true) - $startedAt) * 1000);
+
+            return response()->json([
+                'action' => $action,
+                'status' => $res->status(),
+                'duration_ms' => $durationMs,
+                'request' => [
+                    'method' => 'POST',
+                    'path' => $rollbackPath,
+                    'body' => $rollbackPayload,
+                ],
+                'response' => $res->json(),
+                'latest_tamper_log' => $this->latestTamperLog($user->id),
+            ]);
+        }
+
+        // Standard single-request scenarios
         $timestamp = (string) time();
-        $idempotencyKey = (string) Str::uuid();
+        $tamperBodyAfterSign = false;
 
         if ($action === 'hack_resource') {
             $payload['game_data']['resources']['wood'] = 99999;
         } elseif ($action === 'turn_regression') {
-            $payload['game_data']['turn_number'] = max(0, $turn - 2);
+            $payload['game_data']['turn_number'] = max(0, ($currentSave?->turn_number ?? 2) - 1);
+            if ($currentSave === null) {
+                $payload['game_data']['resources']['wood'] = -50; // fallback sanity violation on empty slot
+            }
         } elseif ($action === 'conflict_409') {
             $payload['base_version'] = max(0, $baseVersion - 1);
         } elseif ($action === 'force_overwrite') {
             $payload['base_version'] = max(0, $baseVersion - 1);
             $payload['force_overwrite'] = true;
         } elseif ($action === 'replay_old') {
-            $timestamp = (string) (time() - 120);
+            $timestamp = (string) (time() - 300);
+        } elseif ($action === 'invalid_hmac') {
+            $tamperBodyAfterSign = true;
         }
 
-        $rawBody = json_encode($payload, JSON_UNESCAPED_UNICODE);
-        $path = '/api/saves/auto_save';
-        $signingString = implode("\n", ['POST', $path, $timestamp, $idempotencyKey, hash('sha256', $rawBody)]);
-        $signature = hash_hmac('sha256', $signingString, $secret);
-
-        if ($action === 'invalid_hmac') {
-            $signature = str_repeat('deadbeef', 8);
+        $signed = $this->buildSignedHeaders($path, $payload, $bearer, $secret, $timestamp);
+        $wireBody = $signed['rawBody'];
+        if ($tamperBodyAfterSign) {
+            // Simulate modifying 1 byte of payload after signing (Spec 9.1)
+            $wireBody = str_replace('"wood":' . $wood, '"wood":' . ($wood + 1), $wireBody);
         }
 
-        $response = Http::withHeaders([
-            'Authorization' => "Bearer {$bearer}",
-            'Accept' => 'application/json',
-            'X-Timestamp' => $timestamp,
-            'Idempotency-Key' => $idempotencyKey,
-            'X-Signature' => $signature,
-        ])->withBody($rawBody, 'application/json')->post('http://127.0.0.1:8000' . $path);
+        $response = Http::withHeaders($signed['headers'])
+            ->withBody($wireBody, 'application/json')
+            ->post($apiBase . $path);
+
+        $durationMs = (int) round((microtime(true) - $startedAt) * 1000);
 
         return response()->json([
             'action' => $action,
             'status' => $response->status(),
+            'duration_ms' => $durationMs,
+            'idempotent_replay' => $response->header('Idempotent-Replay') === 'true',
+            'request' => [
+                'method' => 'POST',
+                'path' => $path,
+                'headers' => [
+                    'X-Timestamp' => $signed['headers']['X-Timestamp'],
+                    'Idempotency-Key' => $signed['headers']['Idempotency-Key'],
+                    'X-Signature' => substr($signed['headers']['X-Signature'], 0, 16) . '…',
+                ],
+                'body' => $payload,
+            ],
             'response' => $response->json(),
+            'latest_tamper_log' => $this->latestTamperLog($user->id),
         ]);
+    }
+
+    private function collectDashboardData(): array
+    {
+        $saves = GameSave::with('user')
+            ->withCount('snapshots')
+            ->latest('updated_at')
+            ->take(20)
+            ->get();
+
+        $snapshots = SaveSnapshot::with('gameSave.user')->latest('created_at')->take(20)->get();
+        $tamperLogs = TamperLog::with('user')->latest('created_at')->take(25)->get();
+        $leaderboard = $this->leaderboardService->top(10);
+
+        $stats = [
+            'total_saves' => GameSave::count(),
+            'total_size_kb' => round((float) GameSave::sum('file_size') / 1024, 2),
+            'total_snapshots' => SaveSnapshot::count(),
+            'total_tamper' => TamperLog::where('severity', 'high')->count(),
+            'total_conflicts' => TamperLog::where('rule_code', 'VERSION_CONFLICT')->count(),
+            'total_force_overwrites' => TamperLog::where('rule_code', 'FORCE_OVERWRITE')->count(),
+        ];
+
+        return compact('saves', 'snapshots', 'tamperLogs', 'leaderboard', 'stats');
+    }
+
+    private function getOrCreateSimulatorCredentials(User $user): array
+    {
+        $cacheKey = "coa:simulator:creds:{$user->id}";
+
+        try {
+            $cached = Cache::get($cacheKey);
+            if (is_array($cached) && isset($cached['bearer'], $cached['secret'])) {
+                $tokenId = explode('|', $cached['bearer'])[0] ?? null;
+                if ($tokenId && $user->tokens()->where('id', $tokenId)->exists()) {
+                    return [$cached['bearer'], $cached['secret']];
+                }
+            }
+        } catch (\Throwable) {
+        }
+
+        // Keep simulator tokens tidy: prune old simulator tokens before creating one
+        $user->tokens()->where('name', 'simulator')->delete();
+
+        $secret = base64_encode(random_bytes(32));
+        $newToken = $user->createToken('simulator', ['*'], now()->addHours(24));
+        $newToken->accessToken->forceFill([
+            'session_secret_encrypted' => Crypt::encryptString($secret),
+        ])->save();
+
+        try {
+            Cache::put($cacheKey, [
+                'bearer' => $newToken->plainTextToken,
+                'secret' => $secret,
+            ], now()->addHours(12));
+        } catch (\Throwable) {
+        }
+
+        return [$newToken->plainTextToken, $secret];
+    }
+
+    private function buildSignedHeaders(string $path, array $payload, string $bearer, string $secret, ?string $timestamp = null): array
+    {
+        $timestamp ??= (string) time();
+        $idempotencyKey = (string) Str::uuid();
+        $rawBody = json_encode($payload, JSON_UNESCAPED_UNICODE);
+        $signingString = implode("\n", ['POST', $path, $timestamp, $idempotencyKey, hash('sha256', $rawBody)]);
+        $signature = hash_hmac('sha256', $signingString, $secret);
+
+        return [
+            'rawBody' => $rawBody,
+            'headers' => [
+                'Authorization' => "Bearer {$bearer}",
+                'Accept' => 'application/json',
+                'X-Timestamp' => $timestamp,
+                'Idempotency-Key' => $idempotencyKey,
+                'X-Signature' => $signature,
+            ],
+        ];
+    }
+
+    private function sendSignedRequest(string $apiBase, string $path, array $payload, string $bearer, string $secret)
+    {
+        $signed = $this->buildSignedHeaders($path, $payload, $bearer, $secret);
+
+        return Http::withHeaders($signed['headers'])
+            ->withBody($signed['rawBody'], 'application/json')
+            ->post($apiBase . $path);
+    }
+
+    private function latestTamperLog(int $userId): ?array
+    {
+        $log = TamperLog::where('user_id', $userId)->latest('id')->first();
+        if (! $log) {
+            return null;
+        }
+
+        return [
+            'reason' => $log->reason,
+            'rule_code' => $log->rule_code,
+            'severity' => $log->severity,
+            'action_taken' => $log->action_taken,
+            'request_id' => $log->request_id,
+            'created_at' => $log->created_at?->format('H:i:s d/m'),
+        ];
     }
 }
