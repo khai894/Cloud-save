@@ -19,13 +19,17 @@ class ApiException extends Exception
 
     public function render(): JsonResponse
     {
+        $requestId = request()->attributes->get('request_id')
+            ?? request()->header('X-Request-Id')
+            ?? (string) Str::uuid();
+
         return response()->json([
             'error' => [
                 'code' => $this->errorCode,
                 'message' => $this->getMessage(),
                 'details' => (object) $this->details,
             ],
-            'request_id' => request()->header('X-Request-Id', (string) Str::uuid()),
+            'request_id' => $requestId,
         ], $this->status);
     }
 }

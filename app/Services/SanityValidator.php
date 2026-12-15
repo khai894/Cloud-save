@@ -6,6 +6,7 @@ use App\Exceptions\ApiException;
 use App\Models\GameSave;
 use App\Models\TamperLog;
 use App\Models\User;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Str;
 
 class SanityValidator
@@ -24,13 +25,23 @@ class SanityValidator
             }
         }
 
-        // First save: check initial caps only
+        // First save: check initial caps, initial building levels, and initial sigil unlocks
         if ($current === null) {
             $caps = config('crown_of_ash.initial_cap', []);
             foreach ($caps as $res => $cap) {
                 if ((int) ($newResources[$res] ?? 0) > $cap) {
                     $this->fail($user, $slot, 'Initial Resource Spike', 'RESOURCE_SPIKE', $newGameData);
                 }
+            }
+
+            $maxInitLevels = (int) config('crown_of_ash.initial_max_building_levels', 6);
+            if ($this->sumBuildingLevels($newBuildings) > $maxInitLevels) {
+                $this->fail($user, $slot, 'Initial Building Spike', 'BUILDING_SPIKE', $newGameData);
+            }
+
+            $maxSigilUnlock = (int) config('crown_of_ash.max_sigil_unlock_per_save', 2);
+            if (count($newSigils) > $maxSigilUnlock) {
+                $this->fail($user, $slot, 'Initial Sigil Spike', 'INVALID_SIGIL', $newGameData);
             }
 
             return;
@@ -51,6 +62,7 @@ class SanityValidator
         }
 
         $currentResources = $current->resources ?? [];
+        $currentBuildings = $current->sanity_state['buildings'] ?? [];
 
         // R3: If turn_number is unchanged, resources cannot increase
         if ($deltaTurn === 0) {
@@ -61,14 +73,38 @@ class SanityValidator
             }
         } else {
             // R5: Allowed resource gain formula
-            $this->validateResourceGains($user, $slot, $newResources, $currentResources, $current->sanity_state['buildings'] ?? [], $deltaTurn, $newGameData);
+            $this->validateResourceGains($user, $slot, $newResources, $currentResources, $currentBuildings, $deltaTurn, $newGameData);
         }
 
-        // R8: Unlocked sigils cannot be lost
+        // R7: Building level/count increase cannot exceed max_build_per_turn * max(1, deltaTurn)
+        $maxBuildPerTurn = (int) config('crown_of_ash.max_build_per_turn', 2);
+        $allowedBuildGain = $maxBuildPerTurn * max(1, $deltaTurn);
+        $buildingLevelGain = $this->sumBuildingLevels($newBuildings) - $this->sumBuildingLevels($currentBuildings);
+        if ($buildingLevelGain > $allowedBuildGain) {
+            $this->fail($user, $slot, 'Building Spike', 'BUILDING_SPIKE', $newGameData);
+        }
+
+        // R8: Unlocked sigils cannot be lost, and newly unlocked sigils cannot exceed max_sigil_unlock_per_save
         $currentSigils = $current->sanity_state['unlocked_sigils'] ?? [];
         if (count(array_diff($currentSigils, $newSigils)) > 0) {
             $this->fail($user, $slot, 'Sigil Regression', 'INVALID_SIGIL', $newGameData);
         }
+
+        $maxSigilUnlock = (int) config('crown_of_ash.max_sigil_unlock_per_save', 2);
+        $newSigilGains = array_diff($newSigils, $currentSigils);
+        if (count($newSigilGains) > $maxSigilUnlock) {
+            $this->fail($user, $slot, 'Sigil Unlock Spike', 'INVALID_SIGIL', $newGameData);
+        }
+    }
+
+    private function sumBuildingLevels(array $buildings): int
+    {
+        $total = 0;
+        foreach ($buildings as $b) {
+            $total += (int) ($b['level'] ?? 0);
+        }
+
+        return $total;
     }
 
     private function validateResourceGains(
@@ -111,6 +147,8 @@ class SanityValidator
 
     private function fail(User $user, string $slot, string $reason, string $ruleCode, array $payload): never
     {
+        $requestId = request()->attributes->get('request_id') ?? request()->header('X-Request-Id');
+
         TamperLog::create([
             'user_id' => $user->id,
             'slot_name' => $slot,
@@ -120,9 +158,28 @@ class SanityValidator
             'action_taken' => 'blocked',
             'ip_address' => request()->ip(),
             'user_agent' => Str::limit((string) request()->userAgent(), 250),
-            'request_id' => request()->header('X-Request-Id'),
+            'request_id' => $requestId,
             'payload_snippet' => Str::limit(json_encode($payload), 1000),
         ]);
+
+        if (config('crown_of_ash.cooldown_enabled', true)) {
+            $threshold = (int) config('crown_of_ash.cooldown_threshold', 5);
+            $windowMinutes = (int) config('crown_of_ash.cooldown_window_minutes', 10);
+            $cooldownMinutes = (int) config('crown_of_ash.cooldown_duration_minutes', 15);
+
+            $recentCount = TamperLog::where('user_id', $user->id)
+                ->where('severity', 'high')
+                ->where('created_at', '>=', now()->subMinutes($windowMinutes))
+                ->count();
+
+            if ($recentCount >= $threshold) {
+                try {
+                    Cache::put("coa:cooldown:{$user->id}", true, now()->addMinutes($cooldownMinutes));
+                } catch (\Throwable) {
+                    // Ignore cache errors
+                }
+            }
+        }
 
         throw new ApiException(
             'SANITY_VIOLATION',

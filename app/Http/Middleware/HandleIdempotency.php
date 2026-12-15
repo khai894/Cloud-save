@@ -24,11 +24,14 @@ class HandleIdempotency
 
         $existing = IdempotencyKey::where('user_id', $user->id)
             ->where('key', $key)
-            ->where('expires_at', '>', now())
             ->first();
 
         if ($existing) {
-            return $this->handleExisting($existing, $requestHash);
+            if ($existing->expires_at && $existing->expires_at->isPast()) {
+                $existing->delete();
+            } else {
+                return $this->handleExisting($existing, $requestHash);
+            }
         }
 
         try {
@@ -49,6 +52,13 @@ class HandleIdempotency
 
         try {
             $response = $next($request);
+
+            // Do not cache 5xx errors so clients can safely retry transient server/storage failures.
+            if ($response->getStatusCode() >= 500) {
+                $record->delete();
+
+                return $response;
+            }
 
             $decodedBody = json_decode($response->getContent() ?: '{}', true);
             $record->update([

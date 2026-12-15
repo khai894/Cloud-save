@@ -3,6 +3,8 @@
 namespace Tests\Feature;
 
 use App\Jobs\CreateSnapshotJob;
+use App\Jobs\PruneOrphansJob;
+use App\Models\GameSave;
 use App\Models\SaveSnapshot;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -51,7 +53,7 @@ class SnapshotAndRollbackTest extends TestCase
         ], $rawBody);
     }
 
-    public function test_save_dispatches_snapshot_job_and_rollback_creates_new_version(): void
+    public function test_save_dispatches_snapshot_job_and_rollback_creates_new_version_and_auto_snapshot(): void
     {
         Storage::fake('local');
         Queue::fake();
@@ -72,9 +74,12 @@ class SnapshotAndRollbackTest extends TestCase
         $this->signedPost('/api/saves/auto_save', $v1Payload, $auth['token'], $auth['secret'])->assertOk();
         Queue::assertPushed(CreateSnapshotJob::class);
 
-        // Execute snapshot job synchronously for v1
-        $save = $auth['user']->hasMany(\App\Models\GameSave::class)->first();
+        $save = GameSave::where('user_id', $auth['user']->id)->firstOrFail();
+
+        // Job is idempotent when executed twice
         (new CreateSnapshotJob($save->id, 1, 1, $save->r2_path, $save->checksum, 'Milestone: before_boss', true))->handle();
+        (new CreateSnapshotJob($save->id, 1, 1, $save->r2_path, $save->checksum, 'Milestone: before_boss', true))->handle();
+        $this->assertDatabaseCount('save_snapshots', 1);
 
         $snapshot = SaveSnapshot::where('game_save_id', $save->id)->firstOrFail();
 
@@ -88,7 +93,12 @@ class SnapshotAndRollbackTest extends TestCase
         $this->signedPost('/api/saves/auto_save', $v2Payload, $auth['token'], $auth['secret'])->assertOk()
             ->assertJsonPath('data.version', 2);
 
-        // Rollback to v1 -> creates v3 with v1 data
+        // Stale base_version on rollback -> 409
+        $this->signedPost("/api/saves/auto_save/rollback/{$snapshot->id}", ['base_version' => 1], $auth['token'], $auth['secret'])
+            ->assertStatus(409)
+            ->assertJsonPath('error.code', 'VERSION_CONFLICT');
+
+        // Valid rollback -> creates v3 with v1 data + auto-snapshot of v2 + audit log
         $rollbackRes = $this->signedPost(
             "/api/saves/auto_save/rollback/{$snapshot->id}",
             ['base_version' => 2],
@@ -99,5 +109,81 @@ class SnapshotAndRollbackTest extends TestCase
         $rollbackRes->assertOk()
             ->assertJsonPath('data.version', 3)
             ->assertJsonPath('data.turn_number', 1);
+
+        $this->assertDatabaseHas('save_snapshots', [
+            'game_save_id' => $save->id,
+            'version' => 2,
+            'note' => 'Auto: before rollback',
+        ]);
+
+        $this->assertDatabaseHas('tamper_logs', [
+            'user_id' => $auth['user']->id,
+            'rule_code' => 'ROLLBACK',
+            'severity' => 'low',
+        ]);
+    }
+
+    public function test_snapshot_retention_keeps_10_auto_and_preserves_milestones(): void
+    {
+        Storage::fake('local');
+        $user = User::factory()->create();
+        $disk = Storage::disk('local');
+
+        $json = json_encode(['turn_number' => 1]);
+        $checksum = hash('sha256', $json);
+        $compressed = gzencode($json);
+
+        $save = GameSave::create([
+            'user_id' => $user->id,
+            'slot_name' => 'auto_save',
+            'version' => 15,
+            'turn_number' => 15,
+            'resources' => ['wood' => 10, 'stone' => 10, 'food' => 10, 'silver_sigil' => 0],
+            'r2_path' => 'saves/1/auto_save/current.json.gz',
+            'checksum' => $checksum,
+            'file_size' => strlen($compressed),
+        ]);
+        $disk->put($save->r2_path, $compressed);
+
+        // Create 1 milestone + 12 auto snapshots via job
+        $mPath = 'saves/1/auto_save/milestone.json.gz';
+        $disk->put($mPath, $compressed);
+        (new CreateSnapshotJob($save->id, 1, 1, $mPath, $checksum, 'Milestone: before_boss', true))->handle();
+
+        for ($v = 2; $v <= 13; $v++) {
+            $p = "saves/1/auto_save/v{$v}.json.gz";
+            $disk->put($p, $compressed);
+            (new CreateSnapshotJob($save->id, $v, $v, $p, $checksum, null, false))->handle();
+        }
+
+        $this->assertSame(10, SaveSnapshot::where('game_save_id', $save->id)->where('is_milestone', false)->count());
+        $this->assertSame(1, SaveSnapshot::where('game_save_id', $save->id)->where('is_milestone', true)->count());
+        $this->assertFalse($disk->exists('saves/1/auto_save/v2.json.gz'));
+        $this->assertTrue($disk->exists($mPath));
+    }
+
+    public function test_prune_orphans_job_deletes_unreferenced_old_files(): void
+    {
+        Storage::fake('local');
+        $disk = Storage::disk('local');
+        $disk->put('saves/1/auto_save/orphan.json.gz', gzencode('{}'));
+
+        // Run with olderThanHours = -1 so freshly created orphan is eligible in test
+        (new PruneOrphansJob(-1))->handle();
+
+        $this->assertFalse($disk->exists('saves/1/auto_save/orphan.json.gz'));
+    }
+
+    public function test_dashboard_admin_auth_blocks_when_enabled(): void
+    {
+        config()->set('crown_of_ash.admin_auth_enabled', true);
+        config()->set('crown_of_ash.admin_user', 'admin');
+        config()->set('crown_of_ash.admin_password', 'secret-admin');
+
+        $this->get('/dashboard')->assertStatus(401);
+
+        $this->withHeaders([
+            'Authorization' => 'Basic ' . base64_encode('admin:secret-admin'),
+        ])->get('/dashboard')->assertOk();
     }
 }

@@ -44,7 +44,7 @@ class AuthController extends Controller
                     'email' => $user->email,
                 ],
             ],
-            'request_id' => $request->header('X-Request-Id', (string) Str::uuid()),
+            'request_id' => $request->attributes->get('request_id') ?? $request->header('X-Request-Id', (string) Str::uuid()),
         ]);
     }
 
@@ -54,7 +54,7 @@ class AuthController extends Controller
 
         return response()->json([
             'data' => ['logged_out' => true],
-            'request_id' => $request->header('X-Request-Id', (string) Str::uuid()),
+            'request_id' => $request->attributes->get('request_id') ?? $request->header('X-Request-Id', (string) Str::uuid()),
         ]);
     }
 }

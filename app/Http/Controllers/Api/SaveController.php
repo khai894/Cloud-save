@@ -28,7 +28,7 @@ class SaveController extends Controller
                 'checksum' => $save->checksum,
                 'updated_at' => $save->updated_at?->toIso8601String(),
             ],
-            'request_id' => $request->header('X-Request-Id', (string) Str::uuid()),
+            'request_id' => $request->attributes->get('request_id') ?? $request->header('X-Request-Id', (string) Str::uuid()),
         ]);
     }
 
@@ -49,7 +49,7 @@ class SaveController extends Controller
                 'updated_at' => $save->updated_at?->toIso8601String(),
                 'game_data' => $result['game_data'],
             ],
-            'request_id' => $request->header('X-Request-Id', (string) Str::uuid()),
+            'request_id' => $request->attributes->get('request_id') ?? $request->header('X-Request-Id', (string) Str::uuid()),
         ])->header('ETag', $save->checksum);
     }
 
@@ -57,7 +57,7 @@ class SaveController extends Controller
     {
         return response()->json([
             'data' => $this->saveService->snapshots($request->user(), $slot),
-            'request_id' => $request->header('X-Request-Id', (string) Str::uuid()),
+            'request_id' => $request->attributes->get('request_id') ?? $request->header('X-Request-Id', (string) Str::uuid()),
         ]);
     }
 
@@ -82,7 +82,7 @@ class SaveController extends Controller
                 'checksum' => $save->checksum,
                 'updated_at' => $save->updated_at?->toIso8601String(),
             ],
-            'request_id' => $request->header('X-Request-Id', (string) Str::uuid()),
+            'request_id' => $request->attributes->get('request_id') ?? $request->header('X-Request-Id', (string) Str::uuid()),
         ]);
     }
 }

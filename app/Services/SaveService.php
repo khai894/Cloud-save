@@ -8,6 +8,7 @@ use App\Models\GameSave;
 use App\Models\SaveSnapshot;
 use App\Models\TamperLog;
 use App\Models\User;
+use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
@@ -55,7 +56,7 @@ class SaveService
             }
         } catch (ApiException $e) {
             throw $e;
-        } catch (Throwable $e) {
+        } catch (Throwable) {
             throw new ApiException('STORAGE_UNAVAILABLE', 'Lỗi kết nối Cloud Storage.', 503);
         }
 
@@ -67,23 +68,33 @@ class SaveService
 
                 if ($baseVersion === 0) {
                     if ($existing !== null) {
-                        throw $this->conflictException($existing, $baseVersion);
+                        throw $this->conflictException($user, $slot, $existing, $baseVersion);
                     }
 
-                    return GameSave::create([
-                        'user_id' => $user->id,
-                        'slot_name' => $slot,
-                        'version' => 1,
-                        'turn_number' => (int) $gameData['turn_number'],
-                        'resources' => $gameData['resources'],
-                        'sanity_state' => [
-                            'buildings' => $gameData['buildings'] ?? [],
-                            'unlocked_sigils' => $gameData['unlocked_sigils'] ?? [],
-                        ],
-                        'r2_path' => $objectPath,
-                        'checksum' => $checksum,
-                        'file_size' => $fileSize,
-                    ]);
+                    try {
+                        return GameSave::create([
+                            'user_id' => $user->id,
+                            'slot_name' => $slot,
+                            'version' => 1,
+                            'turn_number' => (int) $gameData['turn_number'],
+                            'resources' => $gameData['resources'],
+                            'sanity_state' => [
+                                'buildings' => $gameData['buildings'] ?? [],
+                                'unlocked_sigils' => $gameData['unlocked_sigils'] ?? [],
+                            ],
+                            'r2_path' => $objectPath,
+                            'checksum' => $checksum,
+                            'file_size' => $fileSize,
+                        ]);
+                    } catch (QueryException) {
+                        $raced = GameSave::where('user_id', $user->id)
+                            ->where('slot_name', $slot)
+                            ->first();
+                        if ($raced !== null) {
+                            throw $this->conflictException($user, $slot, $raced, $baseVersion);
+                        }
+                        throw new ApiException('STORAGE_UNAVAILABLE', 'Lỗi lưu metadata vào cơ sở dữ liệu.', 500);
+                    }
                 }
 
                 if ($existing === null) {
@@ -91,6 +102,24 @@ class SaveService
                 }
 
                 $forceOverwrite = (bool) ($payload['force_overwrite'] ?? false);
+
+                if ($forceOverwrite) {
+                    // Auto-snapshot the current server version before force overwriting (Spec 5.3 & T9)
+                    SaveSnapshot::firstOrCreate(
+                        [
+                            'game_save_id' => $existing->id,
+                            'version' => $existing->version,
+                        ],
+                        [
+                            'turn_number' => $existing->turn_number,
+                            'r2_path' => $existing->r2_path,
+                            'checksum' => $existing->checksum,
+                            'note' => 'Auto: before force_overwrite',
+                            'is_milestone' => false,
+                            'created_at' => now(),
+                        ]
+                    );
+                }
 
                 $query = GameSave::where('id', $existing->id);
                 if (! $forceOverwrite) {
@@ -113,7 +142,7 @@ class SaveService
 
                 if ($affected === 0) {
                     $fresh = GameSave::find($existing->id);
-                    throw $this->conflictException($fresh ?? $existing, $baseVersion);
+                    throw $this->conflictException($user, $slot, $fresh ?? $existing, $baseVersion);
                 }
 
                 if ($forceOverwrite) {
@@ -121,44 +150,47 @@ class SaveService
                         'user_id' => $user->id,
                         'slot_name' => $slot,
                         'reason' => 'Force Overwrite',
+                        'rule_code' => 'FORCE_OVERWRITE',
                         'severity' => 'low',
                         'action_taken' => 'logged',
                         'ip_address' => request()->ip(),
-                        'user_agent' => request()->userAgent(),
-                        'request_id' => request()->header('X-Request-Id'),
+                        'user_agent' => Str::limit((string) request()->userAgent(), 250),
+                        'request_id' => request()->attributes->get('request_id') ?? request()->header('X-Request-Id'),
                     ]);
                 }
 
                 return GameSave::findOrFail($existing->id);
             });
-
-            $milestone = $payload['milestone'] ?? null;
-            CreateSnapshotJob::dispatch(
-                $saved->id,
-                $saved->version,
-                $saved->turn_number,
-                $saved->r2_path,
-                $saved->checksum,
-                $milestone ? "Milestone: {$milestone}" : null,
-                $milestone !== null
-            )->afterCommit();
-
-            $this->leaderboardService->updateScore(
-                $user,
-                (int) ($gameData['resources']['silver_sigil'] ?? 0),
-                $saved->turn_number
-            );
-
-            return $saved;
         } catch (Throwable $e) {
             try {
                 $disk->delete($objectPath);
             } catch (Throwable) {
-                // Best-effort cleanup; orphan job will handle leftovers.
+                // Best-effort cleanup; PruneOrphansJob will handle leftovers.
             }
 
             throw $e;
         }
+
+        // Post-commit side effects are outside the storage-cleanup try/catch so a queue/Redis error
+        // can NEVER delete an already-committed immutable save object.
+        $milestone = $payload['milestone'] ?? null;
+        CreateSnapshotJob::dispatch(
+            $saved->id,
+            $saved->version,
+            $saved->turn_number,
+            $saved->r2_path,
+            $saved->checksum,
+            $milestone ? "Milestone: {$milestone}" : null,
+            $milestone !== null
+        )->afterCommit();
+
+        $this->leaderboardService->updateScore(
+            $user,
+            (int) ($gameData['resources']['silver_sigil'] ?? 0),
+            $saved->turn_number
+        );
+
+        return $saved;
     }
 
     public function load(User $user, string $slot): array
@@ -177,12 +209,12 @@ class SaveService
         $compressed = $disk->get($save->r2_path);
 
         if ($compressed === null) {
-            throw new ApiException('SAVE_CORRUPTED', 'Không tìm thấy file save trên Storage.', 500);
+            throw new ApiException('SAVE_CORRUPTED', 'Không tìm thấy file save trên Storage. Hãy thử rollback về snapshot gần nhất.', 500);
         }
 
         $json = @gzdecode($compressed);
         if ($json === false || hash('sha256', $json) !== $save->checksum) {
-            throw new ApiException('SAVE_CORRUPTED', 'File save bị hỏng hoặc sai checksum.', 500);
+            throw new ApiException('SAVE_CORRUPTED', 'File save bị hỏng hoặc sai checksum. Hãy thử rollback về snapshot gần nhất.', 500);
         }
 
         return [
@@ -245,7 +277,23 @@ class SaveService
         $disk->put($newPath, $compressed);
 
         try {
-            $updated = DB::transaction(function () use ($save, $baseVersion, $gameData, $newPath, $snapshot, $compressed) {
+            $updated = DB::transaction(function () use ($user, $slot, $save, $baseVersion, $gameData, $newPath, $snapshot, $compressed) {
+                // Auto-snapshot current version before rollback (Spec 5.5)
+                SaveSnapshot::firstOrCreate(
+                    [
+                        'game_save_id' => $save->id,
+                        'version' => $save->version,
+                    ],
+                    [
+                        'turn_number' => $save->turn_number,
+                        'r2_path' => $save->r2_path,
+                        'checksum' => $save->checksum,
+                        'note' => 'Auto: before rollback',
+                        'is_milestone' => false,
+                        'created_at' => now(),
+                    ]
+                );
+
                 $affected = GameSave::where('id', $save->id)
                     ->where('version', $baseVersion)
                     ->update([
@@ -264,23 +312,23 @@ class SaveService
 
                 if ($affected === 0) {
                     $fresh = GameSave::find($save->id);
-                    throw $this->conflictException($fresh ?? $save, $baseVersion);
+                    throw $this->conflictException($user, $slot, $fresh ?? $save, $baseVersion);
                 }
+
+                TamperLog::create([
+                    'user_id' => $user->id,
+                    'slot_name' => $slot,
+                    'reason' => "Rollback to v{$snapshot->version}",
+                    'rule_code' => 'ROLLBACK',
+                    'severity' => 'low',
+                    'action_taken' => 'logged',
+                    'ip_address' => request()->ip(),
+                    'user_agent' => Str::limit((string) request()->userAgent(), 250),
+                    'request_id' => request()->attributes->get('request_id') ?? request()->header('X-Request-Id'),
+                ]);
 
                 return GameSave::findOrFail($save->id);
             });
-
-            CreateSnapshotJob::dispatch(
-                $updated->id,
-                $updated->version,
-                $updated->turn_number,
-                $updated->r2_path,
-                $updated->checksum,
-                "Rollback to v{$snapshot->version}",
-                false
-            )->afterCommit();
-
-            return $updated;
         } catch (Throwable $e) {
             try {
                 $disk->delete($newPath);
@@ -288,10 +336,34 @@ class SaveService
             }
             throw $e;
         }
+
+        CreateSnapshotJob::dispatch(
+            $updated->id,
+            $updated->version,
+            $updated->turn_number,
+            $updated->r2_path,
+            $updated->checksum,
+            "Rollback to v{$snapshot->version}",
+            false
+        )->afterCommit();
+
+        return $updated;
     }
 
-    private function conflictException(GameSave $serverSave, int $clientBaseVersion): ApiException
+    private function conflictException(User $user, string $slot, GameSave $serverSave, int $clientBaseVersion): ApiException
     {
+        TamperLog::create([
+            'user_id' => $user->id,
+            'slot_name' => $slot,
+            'reason' => 'Version Conflict',
+            'rule_code' => 'VERSION_CONFLICT',
+            'severity' => 'low',
+            'action_taken' => 'blocked',
+            'ip_address' => request()->ip(),
+            'user_agent' => Str::limit((string) request()->userAgent(), 250),
+            'request_id' => request()->attributes->get('request_id') ?? request()->header('X-Request-Id'),
+        ]);
+
         return new ApiException(
             'VERSION_CONFLICT',
             'Save trên server mới hơn bản bạn đang giữ.',

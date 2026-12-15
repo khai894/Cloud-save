@@ -1,58 +1,64 @@
-<p align="center"><a href="https://laravel.com" target="_blank"><img src="https://raw.githubusercontent.com/laravel/art/master/logo-lockup/5%20SVG/2%20CMYK/1%20Full%20Color/laravel-logolockup-cmyk-red.svg" width="400" alt="Laravel Logo"></a></p>
+# Crown of Ash — Cloud Save, Anti-Tamper & Conflict Resolution Service
 
-<p align="center">
-<a href="https://github.com/laravel/framework/actions"><img src="https://github.com/laravel/framework/workflows/tests/badge.svg" alt="Build Status"></a>
-<a href="https://packagist.org/packages/laravel/framework"><img src="https://img.shields.io/packagist/dt/laravel/framework" alt="Total Downloads"></a>
-<a href="https://packagist.org/packages/laravel/framework"><img src="https://img.shields.io/packagist/v/laravel/framework" alt="Latest Stable Version"></a>
-<a href="https://packagist.org/packages/laravel/framework"><img src="https://img.shields.io/packagist/l/laravel/framework" alt="License"></a>
-</p>
+Backend service (Laravel + MySQL + Redis + Cloudflare R2) cung cấp hệ thống **Cloud Save**, **chống gian lận (Anti-Tamper)**, **xử lý xung đột đa thiết bị (Atomic Optimistic Locking)** và **Snapshot / Rollback qua Queue** cho tựa game *Crown of Ash* (Unity 6, phát hành trên itch.io).
 
-## About Laravel
+> Đặc tả chi tiết xem tại [SPEC_MiniProject_CloudSave_v2.md](./SPEC_MiniProject_CloudSave_v2.md).
 
-Laravel is a web application framework with expressive, elegant syntax. We believe development must be an enjoyable and creative experience to be truly fulfilling. Laravel takes the pain out of development by easing common tasks used in many web projects, such as:
+## Tính năng chính
 
-- [Simple, fast routing engine](https://laravel.com/docs/routing).
-- [Powerful dependency injection container](https://laravel.com/docs/container).
-- Multiple back-ends for [session](https://laravel.com/docs/session) and [cache](https://laravel.com/docs/cache) storage.
-- Expressive, intuitive [database ORM](https://laravel.com/docs/eloquent).
-- Database agnostic [schema migrations](https://laravel.com/docs/migrations).
-- [Robust background job processing](https://laravel.com/docs/queues).
-- [Real-time event broadcasting](https://laravel.com/docs/broadcasting).
+- **Per-session HMAC-SHA256 + Anti-Replay:** Cấp `session_secret` mã hóa theo từng Sanctum token, ký trên raw body bytes (`METHOD\nPATH\nX-Timestamp\nIdempotency-Key\nSHA256(body)`), cửa sổ thời gian ±60s, hỗ trợ Idempotency-Key (`Idempotent-Replay: true`).
+- **Server-side Sanity Validator:** Kiểm tra R1–R8 (`TURN_REGRESSION`, `TURN_JUMP_TOO_LARGE`, `RESOURCE_GAIN_WITHOUT_TURN`, `NEGATIVE_RESOURCE`, `RESOURCE_SPIKE`, `BUILDING_SPIKE`, `INVALID_SIGIL`), tự động ghi `tamper_logs` và áp `ACCOUNT_COOLDOWN` khi phát hiện gian lận lặp lại.
+- **Atomic Optimistic Locking (409 Conflict):** Conditional `UPDATE ... WHERE id = ? AND version = ?`, tự dọn object R2 khi conflict, tự tạo snapshot bản server cũ trước khi `force_overwrite` hoặc `rollback`.
+- **Immutable Object Storage (Cloudflare R2 / Local):** Nén `.json.gz`, lưu key mới theo UUID, verify SHA-256 checksum khi đọc và trong `CreateSnapshotJob`. Retention giữ 10 auto snapshot + tối đa 20 milestone snapshot, kèm Scheduled Jobs (`PruneOrphansJob`, `PruneExpiredIdempotencyKeysJob`).
+- **Game Wiki & Cloud Save Console:** Trang Wiki lấy cảm hứng từ *Demacia Rising* & *The Demon's Hand*, cùng Dashboard với **Demo Simulator 10 kịch bản**, **Cloud Save Inspector**, **Snapshot Rollback UI** và **Redis Leaderboard**.
 
-Laravel is accessible, powerful, and provides tools required for large, robust applications.
-
-## Learning Laravel
-
-Laravel has the most extensive and thorough [documentation](https://laravel.com/docs) and video tutorial library of all modern web application frameworks, making it a breeze to get started with the framework.
-
-In addition, [Laracasts](https://laracasts.com) contains thousands of video tutorials on a range of topics including Laravel, modern PHP, unit testing, and JavaScript. Boost your skills by digging into our comprehensive video library.
-
-You can also watch bite-sized lessons with real-world projects on [Laravel Learn](https://laravel.com/learn), where you will be guided through building a Laravel application from scratch while learning PHP fundamentals.
-
-## Agentic Development
-
-Laravel's predictable structure and conventions make it ideal for AI coding agents like Claude Code, Cursor, and GitHub Copilot. Install [Laravel Boost](https://laravel.com/docs/ai) to supercharge your AI workflow:
+## Chạy nhanh bằng Docker
 
 ```bash
-composer require laravel/boost --dev
-
-php artisan boost:install
+cp .env.example .env
+docker compose up -d --build
+docker compose run --rm app composer install --no-interaction
+docker compose run --rm app php artisan key:generate
+docker compose run --rm app php artisan migrate
+docker compose up -d --force-recreate app queue
 ```
 
-Boost provides your agent 15+ tools and skills that help agents build Laravel applications while following best practices.
+Truy cập:
+- **Game Wiki:** `http://localhost:8000/`
+- **Cloud Save Dashboard & Simulator:** `http://localhost:8000/dashboard`
+- **Healthcheck:** `http://localhost:8000/up`
 
-## Contributing
+## Cấu hình Cloudflare R2 & Admin Auth
 
-Thank you for considering contributing to the Laravel framework! The contribution guide can be found in the [Laravel documentation](https://laravel.com/docs/contributions).
+Trong `.env`:
+```env
+SAVE_DISK=r2
+R2_ACCESS_KEY_ID=...
+R2_SECRET_ACCESS_KEY=...
+R2_DEFAULT_REGION=auto
+R2_BUCKET=crown-of-ash-saves
+R2_ENDPOINT=https://<account_id>.r2.cloudflarestorage.com
 
-## Code of Conduct
+# Bật HTTP Basic Auth cho /dashboard khi deploy
+COA_ADMIN_AUTH_ENABLED=true
+COA_ADMIN_USER=admin
+COA_ADMIN_PASSWORD=your-strong-password
+```
 
-In order to ensure that the Laravel community is welcoming to all, please review and abide by the [Code of Conduct](https://laravel.com/docs/contributions#code-of-conduct).
+## Chạy bộ kiểm thử (Tests)
 
-## Security Vulnerabilities
+```bash
+docker exec coa_app php artisan test
+```
 
-If you discover a security vulnerability within Laravel, please send an e-mail to Taylor Otwell via [taylor@laravel.com](mailto:taylor@laravel.com). All security vulnerabilities will be promptly addressed.
+## Danh sách API Endpoints
 
-## License
-
-The Laravel framework is open-sourced software licensed under the [MIT license](https://opensource.org/licenses/MIT).
+| Method | Endpoint | Mô tả | HMAC |
+|---|---|---|---|
+| `POST` | `/api/auth/login` | Đăng nhập, nhận `token` + `session_secret` | Không |
+| `POST` | `/api/auth/logout` | Thu hồi token hiện tại | Không |
+| `POST` | `/api/saves/{slot}` | Lưu game (`auto_save`, `slot_1`, `slot_2`) | **Có** |
+| `GET` | `/api/saves/{slot}` | Tải bản save mới nhất (hỗ trợ `ETag` / `304`) | Không |
+| `GET` | `/api/saves/{slot}/snapshots` | Danh sách snapshot của slot | Không |
+| `POST` | `/api/saves/{slot}/rollback/{snapshotId}` | Rollback tạo version mới từ snapshot | **Có** |
+| `GET` | `/api/leaderboard` | Top bảng xếp hạng từ Redis Sorted Set | Không |

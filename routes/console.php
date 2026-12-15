@@ -1,8 +1,8 @@
 <?php
 
-use Illuminate\Foundation\Inspiring;
-use Illuminate\Support\Facades\Artisan;
+use App\Jobs\PruneExpiredIdempotencyKeysJob;
+use App\Jobs\PruneOrphansJob;
+use Illuminate\Support\Facades\Schedule;
 
-Artisan::command('inspire', function () {
-    $this->comment(Inspiring::quote());
-})->purpose('Display an inspiring quote');
+Schedule::job(new PruneOrphansJob(24))->dailyAt('03:00');
+Schedule::job(new PruneExpiredIdempotencyKeysJob())->hourly();

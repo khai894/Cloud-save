@@ -3,7 +3,9 @@
 namespace App\Services;
 
 use App\Models\User;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Redis;
+use Throwable;
 
 class LeaderboardService
 {
@@ -13,12 +15,24 @@ class LeaderboardService
     {
         // Composite score: silver_sigil * 100000 + turn_number (higher sigil wins, tie-breaker higher turn)
         $score = ($silverSigil * 100000) + $turnNumber;
-        Redis::zadd(self::KEY, $score, (string) $user->id);
+
+        try {
+            Redis::zadd(self::KEY, $score, (string) $user->id);
+        } catch (Throwable $e) {
+            Log::warning('Leaderboard Redis update skipped: ' . $e->getMessage());
+        }
     }
 
     public function top(int $limit = 10): array
     {
-        $entries = Redis::zrevrange(self::KEY, 0, $limit - 1, 'WITHSCORES');
+        try {
+            $entries = Redis::zrevrange(self::KEY, 0, $limit - 1, 'WITHSCORES');
+        } catch (Throwable $e) {
+            Log::warning('Leaderboard Redis read skipped: ' . $e->getMessage());
+
+            return [];
+        }
+
         if (empty($entries)) {
             return [];
         }

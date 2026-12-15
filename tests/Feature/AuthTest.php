@@ -52,6 +52,46 @@ class AuthTest extends TestCase
         ]);
 
         $response->assertStatus(401)
-            ->assertJsonPath('error.code', 'UNAUTHENTICATED');
+            ->assertJsonPath('error.code', 'UNAUTHENTICATED')
+            ->assertJsonStructure(['error' => ['code', 'message', 'details'], 'request_id']);
+    }
+
+    public function test_login_validation_error_uses_unified_error_schema(): void
+    {
+        $response = $this->postJson('/api/auth/login', [
+            'email' => 'not-an-email',
+        ]);
+
+        $response->assertStatus(422)
+            ->assertJsonPath('error.code', 'VALIDATION_FAILED')
+            ->assertJsonStructure(['error' => ['code', 'message', 'details' => ['errors']], 'request_id']);
+    }
+
+    public function test_logout_revokes_token_and_unauthenticated_uses_unified_schema(): void
+    {
+        $user = User::factory()->create([
+            'password' => Hash::make('secret123'),
+        ]);
+
+        $login = $this->postJson('/api/auth/login', [
+            'email' => $user->email,
+            'password' => 'secret123',
+        ]);
+        $token = $login->json('data.token');
+
+        $this->withHeader('Authorization', "Bearer {$token}")
+            ->postJson('/api/auth/logout')
+            ->assertOk()
+            ->assertJsonPath('data.logged_out', true);
+
+        $this->assertDatabaseCount('personal_access_tokens', 0);
+
+        $this->app['auth']->forgetGuards();
+
+        $this->withHeader('Authorization', "Bearer {$token}")
+            ->getJson('/api/saves/auto_save')
+            ->assertStatus(401)
+            ->assertJsonPath('error.code', 'UNAUTHENTICATED')
+            ->assertJsonStructure(['error' => ['code', 'message', 'details'], 'request_id']);
     }
 }

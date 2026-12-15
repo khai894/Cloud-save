@@ -39,10 +39,23 @@ return [
         'silver_sigil' => 5,
     ],
 
+    'initial_max_building_levels' => 6,
     'max_silver_sigil_gain_per_save' => 2,
     'max_building_level' => 3,
     'max_build_per_turn' => 2,
     'building_whitelist' => ['Farm', 'Lumberyard', 'Quarry', 'Forge', 'RuneTower', 'Barracks'],
     'sigil_whitelist' => ['sigil_ember', 'sigil_blood_pact', 'sigil_ash_crown', 'sigil_void_ward'],
     'max_sigil_unlock_per_save' => 2,
+
+    'max_auto_snapshots' => 10,
+    'max_milestone_snapshots' => 20,
+
+    'cooldown_enabled' => (bool) env('COA_COOLDOWN_ENABLED', true),
+    'cooldown_threshold' => (int) env('COA_COOLDOWN_THRESHOLD', 5),
+    'cooldown_window_minutes' => (int) env('COA_COOLDOWN_WINDOW_MINUTES', 10),
+    'cooldown_duration_minutes' => (int) env('COA_COOLDOWN_DURATION_MINUTES', 15),
+
+    'admin_user' => env('COA_ADMIN_USER', 'admin'),
+    'admin_password' => env('COA_ADMIN_PASSWORD', 'crownofash'),
+    'admin_auth_enabled' => (bool) env('COA_ADMIN_AUTH_ENABLED', false),
 ];
