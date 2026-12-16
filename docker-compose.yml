@@ -61,6 +61,15 @@ services:
     networks:
       - coa_net
 
+  mailpit:
+    image: axllent/mailpit:latest
+    container_name: coa_mailpit
+    ports:
+      - "8025:8025"
+      - "1025:1025"
+    networks:
+      - coa_net
+
 volumes:
   coa_mysql_data:
 

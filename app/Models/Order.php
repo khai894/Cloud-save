@@ -3,10 +3,12 @@
 namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
 class Order extends Model
 {
     protected $fillable = [
+        'user_id',
         'order_code',
         'customer_name',
         'email',
@@ -34,12 +36,21 @@ class Order extends Model
         ];
     }
 
+    public function user(): BelongsTo
+    {
+        return $this->belongsTo(User::class);
+    }
+
     public function sepayQrUrl(): string
     {
+        $amountDue = $this->paid_amount > 0 && $this->paid_amount < $this->total_vnd
+            ? $this->total_vnd - $this->paid_amount
+            : $this->total_vnd;
+
         $query = http_build_query([
             'acc' => config('sepay.account_number'),
             'bank' => config('sepay.bank'),
-            'amount' => $this->total_vnd,
+            'amount' => $amountDue,
             'des' => $this->order_code,
             'template' => config('sepay.qr_template', 'compact'),
         ]);

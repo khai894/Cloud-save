@@ -3,32 +3,41 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
+use App\Mail\OrderPaidMail;
 use App\Models\Order;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Mail;
 
 class SepayWebhookController extends Controller
 {
     public function handle(Request $request): JsonResponse
     {
-        $expectedKey = (string) config('sepay.webhook_api_key', '');
-        if ($expectedKey !== '') {
-            $authHeader = (string) $request->header('Authorization', '');
-            if (! preg_match('/^Apikey\s+(.+)$/i', $authHeader, $matches)) {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Missing or invalid SePay Apikey header.',
-                ], 401);
-            }
+        $expectedKey = trim((string) config('sepay.webhook_api_key', ''));
+        if ($expectedKey === '') {
+            Log::error('SePay webhook rejected: SEPAY_WEBHOOK_API_KEY is not configured.');
 
-            if (! hash_equals($expectedKey, trim($matches[1]))) {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Invalid SePay API key.',
-                ], 401);
-            }
+            return response()->json([
+                'success' => false,
+                'message' => 'SePay webhook key is not configured on server.',
+            ], 503);
+        }
+
+        $authHeader = (string) $request->header('Authorization', '');
+        if (! preg_match('/^Apikey\s+(.+)$/i', $authHeader, $matches)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Missing or invalid SePay Apikey header.',
+            ], 401);
+        }
+
+        if (! hash_equals($expectedKey, trim($matches[1]))) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Invalid SePay API key.',
+            ], 401);
         }
 
         $payload = $request->all();
@@ -64,7 +73,9 @@ class SepayWebhookController extends Controller
             return response()->json(['success' => true, 'matched' => false]);
         }
 
-        $result = DB::transaction(function () use ($orderCode, $txId, $amount, $payload) {
+        $paidOrder = null;
+
+        $result = DB::transaction(function () use ($orderCode, $txId, $amount, $payload, &$paidOrder) {
             $order = Order::where('order_code', $orderCode)->lockForUpdate()->first();
 
             if (! $order) {
@@ -92,6 +103,10 @@ class SepayWebhookController extends Controller
                 'paid_at' => $isFullyPaid ? now() : null,
             ]);
 
+            if ($isFullyPaid) {
+                $paidOrder = $order->fresh();
+            }
+
             return [
                 'matched' => true,
                 'order_code' => $order->order_code,
@@ -99,6 +114,17 @@ class SepayWebhookController extends Controller
                 'paid_amount' => $order->paid_amount,
             ];
         });
+
+        if ($paidOrder && ! empty($paidOrder->email)) {
+            try {
+                Mail::to($paidOrder->email)->queue(new OrderPaidMail($paidOrder));
+            } catch (\Throwable $e) {
+                Log::warning('Failed to queue OrderPaidMail', [
+                    'order_code' => $paidOrder->order_code,
+                    'error' => $e->getMessage(),
+                ]);
+            }
+        }
 
         return response()->json(array_merge(['success' => true], $result));
     }
