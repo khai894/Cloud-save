@@ -55,7 +55,6 @@ return [
     'cooldown_window_minutes' => (int) env('COA_COOLDOWN_WINDOW_MINUTES', 10),
     'cooldown_duration_minutes' => (int) env('COA_COOLDOWN_DURATION_MINUTES', 15),
 
-    'admin_user' => env('COA_ADMIN_USER', 'admin'),
-    'admin_password' => env('COA_ADMIN_PASSWORD', 'crownofash'),
-    'admin_auth_enabled' => (bool) env('COA_ADMIN_AUTH_ENABLED', false),
+    'admin_email' => env('COA_ADMIN_EMAIL', 'admin@crownofash.local'),
+    'admin_password' => env('COA_ADMIN_PASSWORD', 'admin123456'),
 ];
