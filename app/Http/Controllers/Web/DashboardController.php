@@ -3,7 +3,12 @@
 namespace App\Http\Controllers\Web;
 
 use App\Http\Controllers\Controller;
+use App\Jobs\PruneExpiredIdempotencyKeysJob;
+use App\Jobs\PruneOrphansJob;
+use App\Mail\OrderPaidMail;
 use App\Models\GameSave;
+use App\Models\IdempotencyKey;
+use App\Models\Order;
 use App\Models\SaveSnapshot;
 use App\Models\TamperLog;
 use App\Models\User;
@@ -14,10 +19,13 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Crypt;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
+use Illuminate\Validation\Rule;
 use Illuminate\View\View;
 
 class DashboardController extends Controller
@@ -29,10 +37,9 @@ class DashboardController extends Controller
 
     public function home(): View
     {
-        $leaderboard = $this->leaderboardService->top(10);
-        $featuredMerch = array_slice(ShopController::catalog(), 0, 3);
+        $leaderboard = $this->leaderboardService->top(15);
 
-        return view('wiki', compact('leaderboard', 'featuredMerch'));
+        return view('wiki', compact('leaderboard'));
     }
 
     public function index(): View
@@ -46,29 +53,47 @@ class DashboardController extends Controller
 
         return response()->json([
             'stats' => $data['stats'],
+            'tamper_by_rule' => $data['tamperByRule'],
             'leaderboard' => $data['leaderboard'],
             'saves' => $data['saves']->map(fn (GameSave $s) => [
                 'id' => $s->id,
                 'player' => $s->user->name ?? 'User #' . $s->user_id,
+                'email' => $s->user->email ?? '-',
                 'slot_name' => $s->slot_name,
                 'version' => $s->version,
                 'turn_number' => $s->turn_number,
                 'file_size' => $s->file_size,
                 'checksum' => substr($s->checksum, 0, 12) . '…',
-                'updated_at' => $s->updated_at?->format('H:i:s d/m'),
+                'updated_at' => $s->updated_at?->timezone('Asia/Ho_Chi_Minh')->format('H:i:s d/m'),
                 'snapshots_count' => $s->snapshots_count,
             ]),
+            'orders' => $data['orders']->map(fn (Order $o) => [
+                'id' => $o->id,
+                'order_code' => $o->order_code,
+                'customer_name' => $o->customer_name,
+                'phone' => $o->phone,
+                'total_vnd' => $o->total_vnd,
+                'paid_amount' => $o->paid_amount,
+                'status' => $o->status,
+                'sepay_gateway' => $o->sepay_gateway ?? '-',
+                'sepay_reference_code' => $o->sepay_reference_code ?? '-',
+                'created_at' => $o->created_at?->timezone('Asia/Ho_Chi_Minh')->format('H:i d/m/Y'),
+                'paid_at' => $o->paid_at?->timezone('Asia/Ho_Chi_Minh')->format('H:i d/m/Y'),
+            ]),
+            'players' => $data['players'],
             'tamper_logs' => $data['tamperLogs']->map(fn (TamperLog $l) => [
                 'id' => $l->id,
-                'created_at' => $l->created_at?->format('H:i:s d/m'),
+                'created_at' => $l->created_at?->timezone('Asia/Ho_Chi_Minh')->format('H:i:s d/m'),
                 'player' => $l->user->name ?? 'Guest',
                 'slot_name' => $l->slot_name ?? '-',
                 'reason' => $l->reason,
                 'rule_code' => $l->rule_code ?? '-',
                 'severity' => $l->severity,
                 'action_taken' => $l->action_taken,
+                'ip_address' => $l->ip_address ?? '-',
                 'request_id' => $l->request_id ? substr($l->request_id, 0, 8) : '-',
             ]),
+            'system' => $data['systemInfo'],
         ]);
     }
 
@@ -88,11 +113,12 @@ class DashboardController extends Controller
                 'note' => $snap->note ?? 'Auto Snapshot',
                 'is_milestone' => (bool) $snap->is_milestone,
                 'checksum' => substr($snap->checksum, 0, 12) . '…',
-                'created_at' => $snap->created_at?->format('H:i:s d/m'),
+                'created_at' => $snap->created_at?->timezone('Asia/Ho_Chi_Minh')->format('H:i:s d/m'),
             ]);
 
         return response()->json([
             'id' => $save->id,
+            'player' => $save->user->name ?? 'User #' . $save->user_id,
             'slot' => $save->slot_name,
             'version' => $save->version,
             'turn_number' => $save->turn_number,
@@ -102,6 +128,30 @@ class DashboardController extends Controller
             'updated_at' => $save->updated_at?->toIso8601String(),
             'game_data' => $json ? json_decode($json, true) : null,
             'snapshots' => $snapshots,
+        ]);
+    }
+
+    public function createManualSnapshot(GameSave $save): JsonResponse
+    {
+        $snapshot = SaveSnapshot::firstOrCreate(
+            [
+                'game_save_id' => $save->id,
+                'version' => $save->version,
+            ],
+            [
+                'turn_number' => $save->turn_number,
+                'r2_path' => $save->r2_path,
+                'checksum' => $save->checksum,
+                'note' => 'Admin manual snapshot',
+                'is_milestone' => true,
+                'created_at' => now(),
+            ]
+        );
+
+        return response()->json([
+            'status' => 200,
+            'message' => "Đã lưu Snapshot mốc cho v{$snapshot->version} (slot {$save->slot_name}).",
+            'snapshot_id' => $snapshot->id,
         ]);
     }
 
@@ -124,6 +174,142 @@ class DashboardController extends Controller
         ]);
     }
 
+    public function inspectOrder(Order $order): JsonResponse
+    {
+        return response()->json([
+            'id' => $order->id,
+            'order_code' => $order->order_code,
+            'customer_name' => $order->customer_name,
+            'email' => $order->email,
+            'phone' => $order->phone,
+            'address' => $order->address,
+            'items' => $order->items,
+            'total_vnd' => $order->total_vnd,
+            'paid_amount' => $order->paid_amount,
+            'status' => $order->status,
+            'sepay_transaction_id' => $order->sepay_transaction_id,
+            'sepay_gateway' => $order->sepay_gateway,
+            'sepay_reference_code' => $order->sepay_reference_code,
+            'sepay_payload' => $order->sepay_payload,
+            'created_at' => $order->created_at?->timezone('Asia/Ho_Chi_Minh')->format('H:i:s d/m/Y'),
+            'paid_at' => $order->paid_at?->timezone('Asia/Ho_Chi_Minh')->format('H:i:s d/m/Y'),
+        ]);
+    }
+
+    public function updateOrderStatus(Request $request, Order $order): JsonResponse
+    {
+        $validated = $request->validate([
+            'status' => ['required', 'string', Rule::in(['pending', 'underpaid', 'paid', 'shipped', 'cancelled'])],
+        ]);
+
+        $wasPaid = $order->status === 'paid';
+        $updates = ['status' => $validated['status']];
+        if ($validated['status'] === 'paid' && ! $order->paid_at) {
+            $updates['paid_at'] = now();
+            if ($order->paid_amount < $order->total_vnd) {
+                $updates['paid_amount'] = $order->total_vnd;
+            }
+        }
+
+        $order->update($updates);
+
+        if (! $wasPaid && $order->status === 'paid' && ! empty($order->email)) {
+            try {
+                Mail::to($order->email)->queue(new OrderPaidMail($order->fresh()));
+            } catch (\Throwable) {
+            }
+        }
+
+        return response()->json([
+            'status' => 200,
+            'message' => "Đã cập nhật đơn {$order->order_code} sang trạng thái {$order->status}.",
+            'order' => [
+                'id' => $order->id,
+                'status' => $order->status,
+            ],
+        ]);
+    }
+
+    public function inspectTamperLog(TamperLog $tamperLog): JsonResponse
+    {
+        return response()->json([
+            'id' => $tamperLog->id,
+            'player' => $tamperLog->user?->name ?? 'Guest',
+            'email' => $tamperLog->user?->email ?? '-',
+            'slot_name' => $tamperLog->slot_name ?? '-',
+            'reason' => $tamperLog->reason,
+            'rule_code' => $tamperLog->rule_code ?? '-',
+            'severity' => $tamperLog->severity,
+            'action_taken' => $tamperLog->action_taken,
+            'ip_address' => $tamperLog->ip_address ?? '-',
+            'user_agent' => $tamperLog->user_agent ?? '-',
+            'request_id' => $tamperLog->request_id ?? '-',
+            'payload_snippet' => $tamperLog->payload_snippet,
+            'created_at' => $tamperLog->created_at?->timezone('Asia/Ho_Chi_Minh')->format('H:i:s d/m/Y'),
+        ]);
+    }
+
+    public function clearCooldown(User $user): JsonResponse
+    {
+        try {
+            Cache::forget("coa:cooldown:{$user->id}");
+        } catch (\Throwable) {
+        }
+
+        return response()->json([
+            'status' => 200,
+            'message' => "Đã gỡ Cooldown cho tài khoản {$user->name} ({$user->email}).",
+        ]);
+    }
+
+    public function revokeUserTokens(User $user): JsonResponse
+    {
+        $count = $user->tokens()->count();
+        $user->tokens()->delete();
+
+        try {
+            Cache::forget("coa:simulator:creds:{$user->id}");
+        } catch (\Throwable) {
+        }
+
+        return response()->json([
+            'status' => 200,
+            'message' => "Đã thu hồi {$count} Sanctum token của {$user->name}.",
+        ]);
+    }
+
+    public function rebuildLeaderboard(): JsonResponse
+    {
+        $count = $this->leaderboardService->rebuildFromDatabase();
+
+        return response()->json([
+            'status' => 200,
+            'message' => "Đã đồng bộ lại Redis Leaderboard từ Database ({$count} người chơi).",
+        ]);
+    }
+
+    public function runPruneOrphans(): JsonResponse
+    {
+        (new PruneOrphansJob(24))->handle();
+
+        return response()->json([
+            'status' => 200,
+            'message' => 'Đã chạy xong PruneOrphansJob (dọn object mồ côi > 24h trên Storage).',
+        ]);
+    }
+
+    public function runPruneIdempotency(): JsonResponse
+    {
+        $before = IdempotencyKey::count();
+        (new PruneExpiredIdempotencyKeysJob())->handle();
+        $deleted = max(0, $before - IdempotencyKey::count());
+
+        return response()->json([
+            'status' => 200,
+            'message' => "Đã dọn {$deleted} bản ghi idempotency_keys hết hạn.",
+        ]);
+    }
+
     public function simulate(Request $request): JsonResponse
     {
         $action = (string) $request->input('action', 'valid_save');
@@ -132,7 +318,6 @@ class DashboardController extends Controller
             ['name' => 'Aurelia Heir', 'password' => Hash::make('123456')]
         );
 
-        // Clear any cooldown for simulator user on valid_save/reset so demo never gets stuck
         if (in_array($action, ['valid_save', 'force_overwrite', 'rollback'], true)) {
             try {
                 Cache::forget("coa:cooldown:{$user->id}");
@@ -142,7 +327,6 @@ class DashboardController extends Controller
 
         [$bearer, $secret] = $this->getOrCreateSimulatorCredentials($user);
         $baseUrl = rtrim((string) config('app.url', 'http://127.0.0.1:8000'), '/');
-        // Inside Docker container, localhost:8000 maps to 127.0.0.1:8000
         $apiBase = str_replace('localhost', '127.0.0.1', $baseUrl);
 
         $currentSave = GameSave::where('user_id', $user->id)->where('slot_name', 'auto_save')->first();
@@ -172,7 +356,6 @@ class DashboardController extends Controller
         $path = '/api/saves/auto_save';
         $startedAt = microtime(true);
 
-        // Special Scenario: Parallel 2-device conflict (409)
         if ($action === 'parallel_conflict') {
             if (! $currentSave) {
                 $this->sendSignedRequest($apiBase, $path, $payload, $bearer, $secret);
@@ -212,7 +395,6 @@ class DashboardController extends Controller
             ]);
         }
 
-        // Special Scenario: Replay within 60s (Idempotent-Replay: true)
         if ($action === 'replay_recent') {
             $signed = $this->buildSignedHeaders($path, $payload, $bearer, $secret);
             $first = Http::withHeaders($signed['headers'])->withBody($signed['rawBody'], 'application/json')->post($apiBase . $path);
@@ -241,7 +423,6 @@ class DashboardController extends Controller
             ]);
         }
 
-        // Special Scenario: Spam 12 requests to trigger 429 RATE_LIMITED
         if ($action === 'spam_429') {
             $results = [];
             $lastStatus = 200;
@@ -250,7 +431,7 @@ class DashboardController extends Controller
 
             for ($i = 1; $i <= 12; $i++) {
                 $spamPayload = $payload;
-                $spamPayload['base_version'] = 999; // triggers fast check or 429
+                $spamPayload['base_version'] = 999;
                 $signed = $this->buildSignedHeaders($path, $spamPayload, $bearer, $secret);
                 $res = Http::withHeaders($signed['headers'])->withBody($signed['rawBody'], 'application/json')->post($apiBase . $path);
                 $results[] = "Req #{$i}: HTTP {$res->status()}";
@@ -278,7 +459,6 @@ class DashboardController extends Controller
             ]);
         }
 
-        // Special Scenario: Rollback to earliest snapshot
         if ($action === 'rollback') {
             if (! $currentSave) {
                 return response()->json([
@@ -297,7 +477,7 @@ class DashboardController extends Controller
                     'status' => 404,
                     'duration_ms' => 0,
                     'request' => ['method' => 'POST', 'path' => '/api/saves/auto_save/rollback/{id}'],
-                    'response' => ['error' => ['code' => 'SNAPSHOT_NOT_FOUND', 'message' => 'Chưa có snapshot nào. Đợi Queue Worker xử lý hoặc lưu thêm 1 lần.']],
+                    'response' => ['error' => ['code' => 'SNAPSHOT_NOT_FOUND', 'message' => 'Chưa có snapshot nào.']],
                 ]);
             }
 
@@ -321,7 +501,6 @@ class DashboardController extends Controller
             ]);
         }
 
-        // Standard single-request scenarios
         $timestamp = (string) time();
         $tamperBodyAfterSign = false;
 
@@ -330,7 +509,7 @@ class DashboardController extends Controller
         } elseif ($action === 'turn_regression') {
             $payload['game_data']['turn_number'] = max(0, ($currentSave?->turn_number ?? 2) - 1);
             if ($currentSave === null) {
-                $payload['game_data']['resources']['wood'] = -50; // fallback sanity violation on empty slot
+                $payload['game_data']['resources']['wood'] = -50;
             }
         } elseif ($action === 'conflict_409') {
             $payload['base_version'] = max(0, $baseVersion - 1);
@@ -346,7 +525,6 @@ class DashboardController extends Controller
         $signed = $this->buildSignedHeaders($path, $payload, $bearer, $secret, $timestamp);
         $wireBody = $signed['rawBody'];
         if ($tamperBodyAfterSign) {
-            // Simulate modifying 1 byte of payload after signing (Spec 9.1)
             $wireBody = str_replace('"wood":' . $wood, '"wood":' . ($wood + 1), $wireBody);
         }
 
@@ -381,12 +559,45 @@ class DashboardController extends Controller
         $saves = GameSave::with('user')
             ->withCount('snapshots')
             ->latest('updated_at')
-            ->take(20)
+            ->take(30)
             ->get();
 
-        $snapshots = SaveSnapshot::with('gameSave.user')->latest('created_at')->take(20)->get();
-        $tamperLogs = TamperLog::with('user')->latest('created_at')->take(25)->get();
-        $leaderboard = $this->leaderboardService->top(10);
+        $orders = Order::latest('created_at')->take(40)->get();
+        $tamperLogs = TamperLog::with('user')->latest('created_at')->take(50)->get();
+        $leaderboard = $this->leaderboardService->top(15);
+
+        $players = User::withCount(['gameSaves', 'tamperLogs', 'tokens'])
+            ->latest('id')
+            ->take(40)
+            ->get()
+            ->map(function (User $u) {
+                $inCooldown = false;
+                try {
+                    $inCooldown = Cache::has("coa:cooldown:{$u->id}");
+                } catch (\Throwable) {
+                }
+
+                return [
+                    'id' => $u->id,
+                    'name' => $u->name,
+                    'email' => $u->email,
+                    'is_admin' => (bool) $u->is_admin,
+                    'saves_count' => $u->game_saves_count,
+                    'tamper_count' => $u->tamper_logs_count,
+                    'tokens_count' => $u->tokens_count,
+                    'in_cooldown' => $inCooldown,
+                    'created_at' => $u->created_at?->format('d/m/Y'),
+                ];
+            })->all();
+
+        $tamperByRule = TamperLog::select('rule_code', DB::raw('COUNT(*) as total'))
+            ->whereNotNull('rule_code')
+            ->groupBy('rule_code')
+            ->orderByDesc('total')
+            ->take(6)
+            ->get()
+            ->map(fn ($r) => ['rule_code' => $r->rule_code, 'total' => (int) $r->total])
+            ->all();
 
         $stats = [
             'total_saves' => GameSave::count(),
@@ -395,9 +606,25 @@ class DashboardController extends Controller
             'total_tamper' => TamperLog::where('severity', 'high')->count(),
             'total_conflicts' => TamperLog::where('rule_code', 'VERSION_CONFLICT')->count(),
             'total_force_overwrites' => TamperLog::where('rule_code', 'FORCE_OVERWRITE')->count(),
+            'orders_total' => Order::count(),
+            'orders_paid' => Order::whereIn('status', ['paid', 'shipped'])->count(),
+            'orders_pending' => Order::whereIn('status', ['pending', 'underpaid'])->count(),
+            'revenue_vnd' => (int) Order::whereIn('status', ['paid', 'shipped'])->sum('paid_amount'),
+            'idempotency_count' => IdempotencyKey::count(),
         ];
 
-        return compact('saves', 'snapshots', 'tamperLogs', 'leaderboard', 'stats');
+        $systemInfo = [
+            'save_disk' => config('crown_of_ash.save_disk', 'local'),
+            'r2_bucket' => config('filesystems.disks.r2.bucket') ?: '(chưa đặt)',
+            'queue_connection' => config('queue.default'),
+            'cache_store' => config('cache.default'),
+            'sepay_bank' => config('sepay.bank'),
+            'sepay_account' => config('sepay.account_number'),
+            'sepay_webhook_configured' => trim((string) config('sepay.webhook_api_key', '')) !== '',
+            'cooldown_enabled' => (bool) config('crown_of_ash.cooldown_enabled', true),
+        ];
+
+        return compact('saves', 'orders', 'players', 'tamperLogs', 'tamperByRule', 'leaderboard', 'stats', 'systemInfo');
     }
 
     private function getOrCreateSimulatorCredentials(User $user): array
@@ -415,7 +642,6 @@ class DashboardController extends Controller
         } catch (\Throwable) {
         }
 
-        // Keep simulator tokens tidy: prune old simulator tokens before creating one
         $user->tokens()->where('name', 'simulator')->delete();
 
         $secret = base64_encode(random_bytes(32));
@@ -477,7 +703,7 @@ class DashboardController extends Controller
             'severity' => $log->severity,
             'action_taken' => $log->action_taken,
             'request_id' => $log->request_id,
-            'created_at' => $log->created_at?->format('H:i:s d/m'),
+            'created_at' => $log->created_at?->timezone('Asia/Ho_Chi_Minh')->format('H:i:s d/m'),
         ];
     }
 }

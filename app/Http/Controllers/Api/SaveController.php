@@ -34,11 +34,11 @@ class SaveController extends Controller
 
     public function show(Request $request, string $slot): JsonResponse|Response
     {
-        $result = $this->saveService->load($request->user(), $slot);
+        $result = $this->saveService->load($request->user(), $slot, $request->header('If-None-Match'));
         $save = $result['save'];
 
-        if ($request->header('If-None-Match') === $save->checksum) {
-            return response()->noContent(304);
+        if (! empty($result['not_modified'])) {
+            return response()->noContent(304)->header('ETag', $save->checksum);
         }
 
         return response()->json([

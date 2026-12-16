@@ -11,7 +11,9 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Route;
 
 Route::post('/auth/login', [AuthController::class, 'login'])->middleware('throttle:auth-login');
-Route::post('/webhooks/sepay', [SepayWebhookController::class, 'handle'])->name('webhooks.sepay');
+Route::post('/webhooks/sepay', [SepayWebhookController::class, 'handle'])
+    ->middleware(['throttle:sepay-webhook', LimitPayloadSize::class])
+    ->name('webhooks.sepay');
 
 Route::middleware('auth:sanctum')->group(function () {
     Route::post('/auth/logout', [AuthController::class, 'logout']);

@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Models\GameSave;
 use App\Models\User;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Redis;
@@ -13,7 +14,6 @@ class LeaderboardService
 
     public function updateScore(User $user, int $silverSigil, int $turnNumber): void
     {
-        // Composite score: silver_sigil * 100000 + turn_number (higher sigil wins, tie-breaker higher turn)
         $score = ($silverSigil * 100000) + $turnNumber;
 
         try {
@@ -26,33 +26,67 @@ class LeaderboardService
     public function top(int $limit = 10): array
     {
         try {
-            $entries = Redis::zrevrange(self::KEY, 0, $limit - 1, 'WITHSCORES');
+            // phpredis requires ['WITHSCORES' => true] (or boolean true); string 'WITHSCORES' is ignored!
+            $entries = Redis::zrevrange(self::KEY, 0, $limit - 1, ['WITHSCORES' => true]);
         } catch (Throwable $e) {
             Log::warning('Leaderboard Redis read skipped: ' . $e->getMessage());
 
             return [];
         }
 
-        if (empty($entries)) {
+        if (empty($entries) || ! is_array($entries)) {
             return [];
         }
 
-        $userIds = array_map('intval', array_keys($entries));
+        $userIds = array_values(array_filter(array_map('intval', array_keys($entries)), fn (int $id) => $id > 0));
+        if (empty($userIds)) {
+            return [];
+        }
+
         $users = User::whereIn('id', $userIds)->pluck('name', 'id');
 
         $result = [];
         $rank = 1;
         foreach ($entries as $userId => $score) {
-            $intScore = (int) $score;
+            $uid = (int) $userId;
+            if ($uid <= 0 || ! isset($users[$uid])) {
+                continue;
+            }
+            $intScore = (int) round((float) $score);
             $result[] = [
                 'rank' => $rank++,
-                'user_id' => (int) $userId,
-                'player_name' => $users[(int) $userId] ?? "Player #{$userId}",
+                'user_id' => $uid,
+                'player_name' => $users[$uid],
                 'silver_sigil' => intdiv($intScore, 100000),
                 'turn_number' => $intScore % 100000,
             ];
         }
 
         return $result;
+    }
+
+    public function rebuildFromDatabase(): int
+    {
+        $bestByUser = [];
+
+        foreach (GameSave::select(['user_id', 'turn_number', 'resources'])->cursor() as $save) {
+            $sigil = (int) ($save->resources['silver_sigil'] ?? 0);
+            $score = ($sigil * 100000) + (int) $save->turn_number;
+
+            if (! isset($bestByUser[$save->user_id]) || $score > $bestByUser[$save->user_id]) {
+                $bestByUser[$save->user_id] = $score;
+            }
+        }
+
+        try {
+            Redis::del(self::KEY);
+            foreach ($bestByUser as $userId => $score) {
+                Redis::zadd(self::KEY, $score, (string) $userId);
+            }
+        } catch (Throwable $e) {
+            Log::warning('Leaderboard rebuild failed: ' . $e->getMessage());
+        }
+
+        return count($bestByUser);
     }
 }

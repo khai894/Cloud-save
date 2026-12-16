@@ -174,16 +174,18 @@ class SnapshotAndRollbackTest extends TestCase
         $this->assertFalse($disk->exists('saves/1/auto_save/orphan.json.gz'));
     }
 
-    public function test_dashboard_admin_auth_blocks_when_enabled(): void
+    public function test_dashboard_redirects_to_admin_and_requires_admin_session(): void
     {
-        config()->set('crown_of_ash.admin_auth_enabled', true);
-        config()->set('crown_of_ash.admin_user', 'admin');
-        config()->set('crown_of_ash.admin_password', 'secret-admin');
+        $this->get('/dashboard')->assertRedirect('/admin');
+        $this->get('/admin')->assertRedirect('/admin/login');
 
-        $this->get('/dashboard')->assertStatus(401);
+        $player = User::factory()->create(['is_admin' => false]);
+        $this->actingAs($player)->get('/admin')->assertStatus(403);
 
-        $this->withHeaders([
-            'Authorization' => 'Basic ' . base64_encode('admin:secret-admin'),
-        ])->get('/dashboard')->assertOk();
+        $admin = User::factory()->create();
+        $admin->is_admin = true;
+        $admin->save();
+
+        $this->actingAs($admin)->get('/admin')->assertOk();
     }
 }

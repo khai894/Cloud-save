@@ -20,7 +20,7 @@ class LeaderboardController extends Controller
 
         return response()->json([
             'data' => $this->leaderboardService->top($limit),
-            'request_id' => $request->header('X-Request-Id', (string) Str::uuid()),
+            'request_id' => $request->attributes->get('request_id') ?? $request->header('X-Request-Id', (string) Str::uuid()),
         ]);
     }
 }

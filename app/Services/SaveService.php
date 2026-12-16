@@ -193,7 +193,7 @@ class SaveService
         return $saved;
     }
 
-    public function load(User $user, string $slot): array
+    public function load(User $user, string $slot, ?string $ifNoneMatch = null): array
     {
         $this->validateSlot($slot);
 
@@ -203,6 +203,15 @@ class SaveService
 
         if (! $save) {
             throw new ApiException('SAVE_NOT_FOUND', 'Chưa có bản save nào trong slot này.', 404);
+        }
+
+        // Short-circuit 304 before fetching/decompressing from R2 storage
+        if ($ifNoneMatch !== null && trim($ifNoneMatch, "\"' ") === $save->checksum) {
+            return [
+                'save' => $save,
+                'not_modified' => true,
+                'game_data' => null,
+            ];
         }
 
         $disk = Storage::disk(config('crown_of_ash.save_disk', 'local'));
@@ -219,6 +228,7 @@ class SaveService
 
         return [
             'save' => $save,
+            'not_modified' => false,
             'game_data' => json_decode($json, true, 512, JSON_THROW_ON_ERROR),
         ];
     }
